@@ -709,7 +709,7 @@
      *   user_id UUID REFERENCES public.users(id) ON DELETE CASCADE,
      *   points_purchased INTEGER NOT NULL,
      *   amount_php NUMERIC(10,2) NOT NULL,
-     *   payment_method TEXT NOT NULL CHECK (payment_method IN ('GCash', 'GoTyme', 'MariBank', 'Maya', 'LandBank')),
+     *   payment_method TEXT NOT NULL CHECK (payment_method IN ('GCash', 'GoTyme', 'MariBank', 'Maya', 'LandBank', 'PayPal')),
      *   reference_no TEXT NOT NULL,
      *   status TEXT NOT NULL DEFAULT 'pending',
      *   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -1665,7 +1665,7 @@
     }
 
     function initiatePointPurchase(points, pricePhp) {
-      const methods = ['GCash', 'GoTyme', 'MariBank', 'Maya', 'LandBank'];
+      const methods = ['GCash', 'GoTyme', 'MariBank', 'Maya', 'LandBank', 'PayPal'];
       openModal(`
         <div class="flex items-center justify-between mb-4">
           <h3 class="text-lg font-extrabold text-white">Choose Payment Method</h3>
@@ -1680,41 +1680,46 @@
           <div class="grid grid-cols-2 gap-2">
             ${methods.map(method => `<label class="cursor-pointer"><input class="peer sr-only" type="radio" name="payment-method" value="${method}" required ${method === 'GCash' ? 'checked' : ''}><span class="block p-3 rounded-xl bg-slate-900 border border-slate-700 peer-checked:border-emerald-400 peer-checked:bg-emerald-500/10 text-center text-sm font-bold text-white">${method}</span></label>`).join('')}
           </div>
-          <div>
-            <label class="block text-xs font-bold uppercase tracking-wider text-slate-300 mb-1.5">Payment reference number</label>
-            <input id="payment-reference-input" required minlength="4" maxlength="60" placeholder="Enter reference after paying"
-              class="w-full px-4 py-3 rounded-xl bg-slate-950 border border-slate-700 text-sm text-white outline-none focus:border-emerald-400">
-          </div>
-          <p class="text-[11px] text-amber-300 leading-relaxed">Your payment details and recipient account are not displayed here. This prototype cannot initiate or verify a real transfer yet. A payment request will remain pending; points will not be credited until a verified payment gateway or administrator confirms it.</p>
+          <p class="text-[11px] text-slate-400 leading-relaxed">You will be sent to the selected provider's secure checkout when the payment gateway is configured. Points are credited only after the provider confirms successful payment.</p>
           <div class="flex gap-2">
             <button type="button" onclick="closeModal()" class="flex-1 py-3 rounded-xl bg-slate-800 text-xs font-bold text-slate-300">Cancel</button>
-            <button type="submit" class="flex-1 py-3 rounded-xl bg-emerald-400 text-xs font-extrabold text-slate-950">Submit Payment Request</button>
+            <button type="submit" class="flex-1 py-3 rounded-xl bg-emerald-400 text-xs font-extrabold text-slate-950">Continue to Secure Checkout</button>
           </div>
         </form>
       `);
     }
 
-    function submitPaymentRequest(event, points, pricePhp) {
+    async function submitPaymentRequest(event, points, pricePhp) {
       event.preventDefault();
       const user = getCurrentUser();
       if (!user) return;
       const method = document.querySelector('input[name="payment-method"]:checked')?.value;
-      const refNo = document.getElementById('payment-reference-input')?.value.trim();
-      if (!method || !refNo) return;
+      if (!method) return;
 
-      appState.transactions.unshift({
-        id: 'tx-' + Date.now(),
-        userId: user.id,
-        pointsPurchased: points,
-        amountPhp: pricePhp,
-        paymentMethod: method,
-        referenceNo: refNo,
-        status: 'pending',
-        createdAt: new Date().toISOString()
-      });
-      saveState();
-      closeModal();
-      showToast('Payment request submitted for verification. Points will be added after confirmation.', 'info');
+      // The server must create the provider checkout session using secret API keys.
+      // Never put gateway secret keys in this browser file.
+      const submitButton = event.submitter;
+      if (submitButton) { submitButton.disabled = true; submitButton.textContent = 'Connecting...'; }
+      try {
+        const response = await fetch('/api/payments/create-checkout', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ points, amountPhp: pricePhp, paymentMethod: method, userId: user.id })
+        });
+        if (!response.ok) throw new Error('Payment checkout is not configured on the server yet.');
+        const checkout = await response.json();
+        if (!checkout.checkoutUrl || !checkout.transactionId) throw new Error('Invalid checkout response from payment server.');
+        appState.transactions.unshift({
+          id: checkout.transactionId, userId: user.id, pointsPurchased: points,
+          amountPhp: pricePhp, paymentMethod: method, status: 'pending',
+          createdAt: new Date().toISOString()
+        });
+        saveState();
+        window.location.assign(checkout.checkoutUrl);
+      } catch (error) {
+        showToast(error.message || 'Unable to start checkout. Please try again later.', 'warning');
+        if (submitButton) { submitButton.disabled = false; submitButton.textContent = 'Continue to Secure Checkout'; }
+      }
     }
 
     function claimDailyReward() {
